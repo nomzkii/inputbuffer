@@ -1,0 +1,9 @@
+{
+    "geode": "6.2.0",
+    "gd": { "win": "2.2091", "mac": "2.2091", "android": "2.2091", "ios": "2.2091" },
+    "id": "local.input-buffer",
+    "version": "v1.0.0",
+    "name": "Input Buffer",
+    "developer": "local",
+    "description": "Stores a slightly early click and jumps as soon as you land."
+}
