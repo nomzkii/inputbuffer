@@ -32,7 +32,7 @@ static void say(std::string const& text) {
 }
 
 static void showMenu() {
-    say("\n===== INPUT BUFFER v8: clicks and releases =====");
+    say("\n===== INPUT BUFFER v9: picks the longest survival =====");
     say("Most ticks a deadly click may be delayed:");
     for (int i = 0; i < 6; ++i) {
         say(std::to_string(i + 1) + ". " + std::to_string(CHOICES[i]) + " tick"
@@ -201,11 +201,11 @@ static char const* modeName(PlayerObject* p) {
 
 // Clicks (or lets go) after `delay` ticks. Returns 0 if the ghost lives, else
 // the tick it died.
-static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool release = false) {
+static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool release = false, int tapHold = 0) {
     bool wave = real->m_isDart;
     bool air = real->m_isBird || real->m_isSwing;
     // How long the click is assumed to be held, and how far past it to look.
-    int hold = wave ? 16 : real->m_isRobot ? 60 : 6;
+    int hold = tapHold > 0 ? tapHold : wave ? 16 : real->m_isRobot ? 60 : 6;
     int after = wave ? 24 : air ? 60 : 240;
 
     auto g = s_ghost.data();
@@ -237,6 +237,40 @@ static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool
 
 static bool isGhost(PlayerObject* p) {
     return s_simulating && p == s_ghost.data();
+}
+
+// How many ticks the player lasts with this delay (NEVER = no death seen).
+// A click may be held short or long, so the best of several holds counts.
+static constexpr int NEVER = 100000;
+
+static int lasts(GJBaseGameLayer* layer, PlayerObject* p, int delay, bool release) {
+    int best = 0;
+    for (int hold : { 0, 2, 8 }) {
+        int died = deathTick(layer, p, delay, release, hold);
+        best = std::max(best, died == 0 ? NEVER : died);
+        if (best == NEVER || release) break;
+    }
+    return best;
+}
+
+// The delay that lasts longest, if it clearly beats acting now. 0 = act now.
+static int bestWait(GJBaseGameLayer* layer, PlayerObject* p, int most, bool release,
+    int& now, int& then) {
+    now = then = lasts(layer, p, 0, release);
+    if (now == NEVER) return 0;
+    int chosen = 0;
+    for (int d = 1; d <= most && then != NEVER; ++d) {
+        int length = lasts(layer, p, d, release);
+        if (length > then && length >= now + 6) {
+            then = length;
+            chosen = d;
+        }
+    }
+    return chosen;
+}
+
+static std::string ticksText(int n) {
+    return n == NEVER ? "safe" : "dies in " + std::to_string(n);
 }
 
 // ---------------------------------------------------------------- gameplay
@@ -279,21 +313,12 @@ class $modify(SaverLayer, GJBaseGameLayer) {
             debug(tag + "predictor not ready");
             return 0;
         }
-        int now = deathTick(this, p, 0);
-        if (now == 0) {
-            debug(tag + "clicking now looks safe");
-            return 0;
-        }
-        for (int d = 1; d <= s_ticks; ++d) {
-            if (deathTick(this, p, d) == 0) {
-                debug(tag + ">>> clicking now dies in " + std::to_string(now)
-                    + " ticks: waiting " + std::to_string(d));
-                return d;
-            }
-        }
-        debug(tag + "dies in " + std::to_string(now) + " ticks, no delay up to "
-            + std::to_string(s_ticks) + " helps");
-        return 0;
+        int now = 0, then = 0;
+        int delay = bestWait(this, p, s_ticks, false, now, then);
+        debug(tag + "click now: " + ticksText(now) + (delay > 0
+            ? "  >>> waiting " + std::to_string(delay) + " (" + ticksText(then) + ")"
+            : now == NEVER ? "" : ", waiting does not help"));
+        return delay;
     }
 
     // How many ticks to keep holding before letting go (wave and robot only).
@@ -302,21 +327,12 @@ class $modify(SaverLayer, GJBaseGameLayer) {
         if (!s_enabled || (!p->m_isDart && !p->m_isRobot)) return 0;
         if (s_updateDt <= 0.f || !makeGhost(this)) return 0;
         std::string tag = std::string("[") + modeName(p) + "] ";
-        int now = deathTick(this, p, 0, true);
-        if (now == 0) {
-            debug(tag + "letting go now looks safe");
-            return 0;
-        }
-        for (int d = 1; d <= s_ticks; ++d) {
-            if (deathTick(this, p, d, true) == 0) {
-                debug(tag + ">>> letting go now dies in " + std::to_string(now)
-                    + " ticks: holding " + std::to_string(d) + " more");
-                return d;
-            }
-        }
-        debug(tag + "letting go dies in " + std::to_string(now) + " ticks, holding up to "
-            + std::to_string(s_ticks) + " more does not help");
-        return 0;
+        int now = 0, then = 0;
+        int delay = bestWait(this, p, s_ticks, true, now, then);
+        debug(tag + "release now: " + ticksText(now) + (delay > 0
+            ? "  >>> holding " + std::to_string(delay) + " (" + ticksText(then) + ")"
+            : now == NEVER ? "" : ", holding does not help"));
+        return delay;
     }
 
     // Send a release now, or hold on a little longer if that saves the player.
