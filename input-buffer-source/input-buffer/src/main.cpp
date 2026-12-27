@@ -32,7 +32,7 @@ static void say(std::string const& text) {
 }
 
 static void showMenu() {
-    say("\n===== INPUT BUFFER v9: picks the longest survival =====");
+    say("\n===== INPUT BUFFER v10: self-check =====");
     say("Most ticks a deadly click may be delayed:");
     for (int i = 0; i < 6; ++i) {
         say(std::to_string(i + 1) + ". " + std::to_string(CHOICES[i]) + " tick"
@@ -126,6 +126,9 @@ static Ref<PlayerObject> s_ghost;
 static Ref<CCLayer> s_hidden;
 static GJBaseGameLayer* s_owner = nullptr;
 static float s_updateDt = 0.f, s_collisionDt = 0.f;
+// what the last simulation actually did, for the self-check line
+static float s_movedX = 0.f, s_movedY = 0.f;
+static int s_checks = 0, s_offered = 0, s_allowed = 0, s_ticksRun = 0;
 
 static void removeGhost() {
     if (s_ghost) s_ghost->removeFromParent();
@@ -213,6 +216,8 @@ static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool
     s_ghostDied = false;
     copyPlayer(g, real);
     int died = 0, landed = 0;
+    s_checks = s_offered = s_allowed = s_ticksRun = 0;
+    float startX = g->m_position.x, startY = g->m_position.y;
     if (release) g->pushButton(PlayerButton::Jump); // start out holding
     for (int t = 1; t <= delay + after; ++t) {
         if (release) {
@@ -224,6 +229,9 @@ static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool
         g->update(s_updateDt);
         g->resetCollisionLog(false);
         layer->checkCollisions(g, s_collisionDt, false);
+        s_ticksRun = t;
+        s_movedX = g->m_position.x - startX;
+        s_movedY = g->m_position.y - startY;
         if (s_ghostDied) {
             died = t;
             break;
@@ -267,6 +275,15 @@ static int bestWait(GJBaseGameLayer* layer, PlayerObject* p, int most, bool rele
         }
     }
     return chosen;
+}
+
+static void selfCheck(GJBaseGameLayer* layer, PlayerObject* p, bool release) {
+    if (!s_debug) return;
+    deathTick(layer, p, 0, release);
+    say("  copy: ran " + std::to_string(s_ticksRun) + " ticks, moved x " + std::to_string(static_cast<int>(s_movedX))
+        + " y " + std::to_string(static_cast<int>(s_movedY)) + ", collision checks " + std::to_string(s_checks)
+        + ", objects " + std::to_string(s_offered) + " (deadly or solid " + std::to_string(s_allowed)
+        + "), dt " + std::to_string(s_updateDt) + " / " + std::to_string(s_collisionDt));
 }
 
 static std::string ticksText(int n) {
@@ -315,6 +332,7 @@ class $modify(SaverLayer, GJBaseGameLayer) {
         }
         int now = 0, then = 0;
         int delay = bestWait(this, p, s_ticks, false, now, then);
+        selfCheck(this, p, false);
         debug(tag + "click now: " + ticksText(now) + (delay > 0
             ? "  >>> waiting " + std::to_string(delay) + " (" + ticksText(then) + ")"
             : now == NEVER ? "" : ", waiting does not help"));
@@ -329,6 +347,7 @@ class $modify(SaverLayer, GJBaseGameLayer) {
         std::string tag = std::string("[") + modeName(p) + "] ";
         int now = 0, then = 0;
         int delay = bestWait(this, p, s_ticks, true, now, then);
+        selfCheck(this, p, true);
         debug(tag + "release now: " + ticksText(now) + (delay > 0
             ? "  >>> holding " + std::to_string(delay) + " (" + ticksText(then) + ")"
             : now == NEVER ? "" : ", holding does not help"));
@@ -406,12 +425,18 @@ class $modify(SaverLayer, GJBaseGameLayer) {
         return GJBaseGameLayer::checkCollisions(player, dt, ignoreDamage);
     }
 
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("GJBaseGameLayer::collisionCheckObjects", Priority::VeryEarly);
+    }
+
     // The ghost only meets blocks, slopes and hazards: no orbs, portals or triggers.
     void collisionCheckObjects(PlayerObject* player, std::vector<GameObject*>* objects, int count, float dt) {
         if (!isGhost(player) || !objects) {
             return GJBaseGameLayer::collisionCheckObjects(player, objects, count, dt);
         }
         std::vector<GameObject*> allowed;
+        ++s_checks;
+        s_offered += count;
         for (int i = 0; i < count && i < static_cast<int>(objects->size()); ++i) {
             auto obj = (*objects)[i];
             if (!obj) continue;
@@ -421,6 +446,7 @@ class $modify(SaverLayer, GJBaseGameLayer) {
                 allowed.push_back(obj);
             }
         }
+        s_allowed += static_cast<int>(allowed.size());
         GJBaseGameLayer::collisionCheckObjects(player, &allowed, static_cast<int>(allowed.size()), dt);
     }
 
@@ -480,6 +506,11 @@ class $modify(HardStreak) {
 };
 
 class $modify(PlayLayer) {
+    static void onModify(auto& self) {
+        // Run before noclip-style mods, so the copy's deaths are always seen.
+        (void)self.setHookPriority("PlayLayer::destroyPlayer", Priority::VeryEarly);
+    }
+
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (s_simulating) {
             s_ghostDied = true; // nobody really dies during a prediction
