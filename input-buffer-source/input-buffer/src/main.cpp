@@ -1,15 +1,15 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+#include <Geode/modify/GameObject.hpp>
+#include <Geode/modify/HardStreak.hpp>
+#include <vector>
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdio>
-#include <map>
 #include <string>
 #include <thread>
-#include <tuple>
-#include <vector>
 
 using namespace geode::prelude;
 
@@ -22,161 +22,6 @@ static std::atomic<int> s_presses = 0, s_delayed = 0;
 
 static constexpr int CHOICES[] { 1, 2, 4, 8, 16, 48 };
 
-// ---------------------------------------------------------------- prediction
-// BEGIN LOGIC
-enum class Mode { None, Cube, Robot, Ball, Spider, Ufo, Swing, Wave };
-
-// Height change after each tick of a click, measured from the game itself.
-// One per (mode, speed, size). "Up" is the gravity direction before the click.
-using ArcKey = std::tuple<Mode, float, float>;
-static std::map<ArcKey, std::vector<float>> s_arcs;
-
-static float arcAt(std::vector<float> const& arc, int i) {
-    int n = arc.size();
-    if (i < n) return arc[i];
-    // Past the measured part: keep the last speed, plus gravity if falling.
-    float y = arc[n - 1], v = arc[n - 1] - arc[n - 2];
-    float g = std::min(v - (arc[n - 2] - arc[n - 3]), 0.f);
-    for (int k = n; k <= i; ++k) {
-        v = std::max(v + g, -std::max(4.f, std::abs(v)));
-        y += v;
-    }
-    return y;
-}
-
-struct Obstacle {
-    CCRect rect;
-    float radius; // > 0 for round hazards such as saws
-    bool solid;
-};
-
-struct Body {
-    Mode mode;
-    float x, y, scale;
-    float up;    // 1 normal gravity, -1 flipped
-    float dx;    // forward speed per tick
-    float vy;    // current vertical speed per tick
-    float g;     // UFO and swing gravity per tick
-    float cap;   // UFO and swing top speed
-    float floor, ceiling; // level surfaces (not objects)
-};
-
-static bool overlaps(Obstacle const& o, CCRect const& box) {
-    if (o.radius <= 0.f) return o.rect.intersectsRect(box);
-    float cx = o.rect.getMidX(), cy = o.rect.getMidY();
-    float dx = cx - std::clamp(cx, box.getMinX(), box.getMaxX());
-    float dy = cy - std::clamp(cy, box.getMinY(), box.getMaxY());
-    return dx * dx + dy * dy < o.radius * o.radius;
-}
-
-// Would the player live if the click happened after `delay` more ticks?
-static bool survives(Body const& b, std::vector<float> const* arc,
-    std::vector<Obstacle> const& obstacles, int delay) {
-    bool const wave = b.mode == Mode::Wave;
-    bool const flying = wave || b.mode == Mode::Ufo || b.mode == Mode::Swing;
-    float const size = (wave ? 10.f : 30.f) * b.scale;
-    float const half = size / 2;
-    float const slope = b.dx * (b.scale < 1.f ? 2.f : 1.f);
-    // How far past the click to look.
-    int const horizon = wave ? 16 : flying ? 48 : 400;
-
-    float x = b.x, y = b.y, v = b.vy, startY = b.y, landY = 0.f;
-    int landedFor = -1;
-
-    for (int k = 1; k <= delay + horizon; ++k) {
-        x += b.dx;
-        int air = k - delay;
-        float prev = y;
-
-        if (landedFor >= 0) {
-            y = landY;
-            if (++landedFor > 8) return true; // landed and still fine
-        } else if (air <= 0) {
-            // before the click
-            if (wave) y -= b.up * slope;
-            else if (flying) {
-                v = std::clamp(v - b.up * b.g, -b.cap, b.cap);
-                y += v;
-            }
-            startY = y;
-        } else if (wave) {
-            y += b.up * slope;
-        } else if (b.mode == Mode::Swing) {
-            v = std::clamp(v + b.up * b.g, -b.cap, b.cap);
-            y += v;
-        } else if (b.mode == Mode::Spider) {
-            // Teleport to the first thing in the old "up" direction.
-            float edge = b.up > 0 ? b.ceiling : b.floor;
-            bool hazard = false;
-            for (auto const& o : obstacles) {
-                if (x + half < o.rect.getMinX() || x - half > o.rect.getMaxX()) continue;
-                float face = b.up > 0 ? o.rect.getMinY() : o.rect.getMaxY();
-                if ((face - y) * b.up > 0.f && (edge - face) * b.up > 0.f) {
-                    edge = face;
-                    hazard = !o.solid;
-                }
-            }
-            if (hazard) return false;
-            if (!std::isfinite(edge)) return true; // nothing known up there
-            y = landY = edge - b.up * half;
-            prev = y;
-            landedFor = 0;
-        } else {
-            y = startY + b.up * arcAt(*arc, air);
-        }
-
-        // Floors, ceilings and block tops/bottoms stop the player.
-        float dir = y > prev ? 1.f : y < prev ? -1.f : 0.f;
-        if (dir != 0.f && landedFor < 0) {
-            float surface = dir < 0 ? b.floor : b.ceiling;
-            bool hit = std::isfinite(surface) && (y + dir * half - surface) * dir >= 0.f;
-            if (!wave) {
-                for (auto const& o : obstacles) {
-                    if (!o.solid || x + half < o.rect.getMinX() || x - half > o.rect.getMaxX()) continue;
-                    float face = dir < 0 ? o.rect.getMaxY() : o.rect.getMinY();
-                    if ((prev + dir * half - face) * dir <= 2.f && (y + dir * half - face) * dir >= 0.f) {
-                        surface = face;
-                        hit = true;
-                        break;
-                    }
-                }
-            }
-            // Cube and robot only land when falling, ball only after crossing.
-            bool lands = air > 0 && ((b.mode == Mode::Ball && dir == b.up)
-                || ((b.mode == Mode::Cube || b.mode == Mode::Robot) && dir == -b.up));
-            if (hit && (flying || lands || std::isfinite(dir < 0 ? b.floor : b.ceiling))) {
-                if (flying || lands) {
-                    y = surface - dir * half;
-                    v = 0.f;
-                }
-                if (lands) {
-                    landY = y;
-                    landedFor = 0;
-                }
-            }
-        }
-
-        CCRect body(x - half, y - half, size, size);
-        CCRect core(x - size * .15f, y - size * .15f, size * .3f, size * .3f);
-        for (auto const& o : obstacles) {
-            // Spikes kill on any touch, and so do blocks for the wave.
-            if (overlaps(o, o.solid && !wave ? core : body)) return false;
-        }
-    }
-    return true;
-}
-
-// Ticks to delay a click: 0 = send now, -1 = dies and can't be saved.
-static int bestDelay(Body const& b, std::vector<float> const* arc,
-    std::vector<Obstacle> const& obstacles, int most) {
-    if (survives(b, arc, obstacles, 0)) return 0;
-    for (int d = 1; d <= most; ++d) {
-        if (survives(b, arc, obstacles, d)) return d;
-    }
-    return -1;
-}
-// END LOGIC
-
 #ifdef GEODE_IS_WINDOWS
 static FILE* s_out = nullptr;
 
@@ -187,7 +32,7 @@ static void say(std::string const& text) {
 }
 
 static void showMenu() {
-    say("\n===== INPUT BUFFER v5: all modes but ship =====");
+    say("\n===== INPUT BUFFER v7: game physics =====");
     say("Most ticks a deadly click may be delayed:");
     for (int i = 0; i < 6; ++i) {
         say(std::to_string(i + 1) + ". " + std::to_string(CHOICES[i]) + " tick"
@@ -271,63 +116,126 @@ $on_mod(Loaded) {
     openConsole();
 }
 
-// ---------------------------------------------------------------- gameplay
+// ---------------------------------------------------------------- ghost
+// A hidden copy of the player, moved by the game's own physics to see what a
+// click would do. While it runs, nothing it touches may change the level.
 
-static Mode modeOf(PlayerObject* p) {
-    if (p->m_isShip) return Mode::None;
-    if (p->m_isBird) return Mode::Ufo;
-    if (p->m_isSwing) return Mode::Swing;
-    if (p->m_isDart) return Mode::Wave;
-    if (p->m_isBall) return Mode::Ball;
-    if (p->m_isRobot) return Mode::Robot;
-    if (p->m_isSpider) return Mode::Spider;
-    return Mode::Cube;
+static bool s_simulating = false;
+static bool s_ghostDied = false;
+static Ref<PlayerObject> s_ghost;
+static Ref<CCLayer> s_hidden;
+static GJBaseGameLayer* s_owner = nullptr;
+static float s_updateDt = 0.f, s_collisionDt = 0.f;
+
+static void removeGhost() {
+    if (s_ghost) s_ghost->removeFromParent();
+    if (s_hidden) s_hidden->removeFromParent();
+    s_ghost = nullptr;
+    s_hidden = nullptr;
+    s_owner = nullptr;
 }
 
-static bool needsArc(Mode m) {
-    return m == Mode::Cube || m == Mode::Robot || m == Mode::Ball || m == Mode::Ufo;
+static bool makeGhost(GJBaseGameLayer* layer) {
+    if (s_ghost && s_owner == layer) return true;
+    removeGhost();
+    s_hidden = CCLayer::create();
+    s_hidden->setVisible(false);
+    layer->addChild(s_hidden, -1000);
+    s_ghost = PlayerObject::create(1, 1, layer, s_hidden, true);
+    if (!s_ghost) return false;
+    s_hidden->addChild(s_ghost);
+    s_owner = layer;
+    return true;
 }
 
-static bool needsGround(Mode m) {
-    return m == Mode::Cube || m == Mode::Robot || m == Mode::Ball || m == Mode::Spider;
+static void copyPlayer(PlayerObject* g, PlayerObject* p) {
+    g->copyAttributes(p);
+    // Leave old vehicles before entering the new one.
+#define MODE(flag, toggle) if (g->flag && !p->flag) g->toggle(false, true);
+    MODE(m_isShip, toggleFlyMode) MODE(m_isBird, toggleBirdMode)
+    MODE(m_isBall, toggleRollMode) MODE(m_isDart, toggleDartMode)
+    MODE(m_isRobot, toggleRobotMode) MODE(m_isSpider, toggleSpiderMode)
+    MODE(m_isSwing, toggleSwingMode)
+#undef MODE
+#define MODE(flag, toggle) if (!g->flag && p->flag) g->toggle(true, true);
+    MODE(m_isShip, toggleFlyMode) MODE(m_isBird, toggleBirdMode)
+    MODE(m_isBall, toggleRollMode) MODE(m_isDart, toggleDartMode)
+    MODE(m_isRobot, toggleRobotMode) MODE(m_isSpider, toggleSpiderMode)
+    MODE(m_isSwing, toggleSwingMode)
+#undef MODE
+    bool mini = p->m_vehicleSize < .9f;
+    if (mini != (g->m_vehicleSize < .9f)) g->togglePlayerScale(mini, true);
+    if (g->m_isUpsideDown != p->m_isUpsideDown) g->flipGravity(p->m_isUpsideDown, true);
+
+    g->m_position = p->m_position;
+    g->setPosition(p->getPosition());
+    g->m_yVelocity = p->m_yVelocity;
+    g->m_isOnGround = p->m_isOnGround;
+    g->m_touchingGround = p->m_touchingGround;
+    g->m_wasTouchingGround = p->m_wasTouchingGround;
+    g->m_gravityMod = p->m_gravityMod;
+    g->m_playerSpeed = p->m_playerSpeed;
+    g->m_isGoingLeft = p->m_isGoingLeft;
+    g->m_holdingButtons = p->m_holdingButtons;
+    g->m_isDead = false;
+    if (g->m_touchingRings) g->m_touchingRings->removeAllObjects();
+    g->resetCollisionLog(true);
 }
 
-static ArcKey keyFor(PlayerObject* p) {
-    return { modeOf(p), static_cast<float>(p->m_playerSpeed), p->m_vehicleSize };
+static char const* modeName(PlayerObject* p) {
+    if (p->m_isShip) return "ship";
+    if (p->m_isBird) return "UFO";
+    if (p->m_isSwing) return "swing";
+    if (p->m_isDart) return "wave";
+    if (p->m_isBall) return "ball";
+    if (p->m_isRobot) return "robot";
+    if (p->m_isSpider) return "spider";
+    return "cube";
 }
 
-static std::vector<Obstacle> obstaclesNear(GJBaseGameLayer* gl, float from, float to) {
-    std::vector<Obstacle> out;
-    for (auto obj : CCArrayExt<GameObject*>(gl->m_objects)) {
-        if (!obj || obj->m_isGroupDisabled || obj->m_isNoTouch) continue;
-        auto type = obj->m_objectType;
-        bool solid = type == GameObjectType::Solid;
-        if (!solid && type != GameObjectType::Hazard
-            && type != GameObjectType::AnimatedHazard) continue;
-        float x = obj->getPositionX();
-        if (x < from - 100.f || x > to + 100.f) continue;
-        out.push_back({ obj->getObjectRect(), obj->m_objectRadius * obj->getScale(), solid });
+// Clicks after `delay` ticks. Returns 0 if the ghost lives, else the tick it died.
+static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay) {
+    bool wave = real->m_isDart;
+    bool air = real->m_isBird || real->m_isSwing;
+    // How long the click is assumed to be held, and how far past it to look.
+    int hold = wave ? 16 : real->m_isRobot ? 60 : 6;
+    int after = wave ? 24 : air ? 60 : 240;
+
+    auto g = s_ghost.data();
+    s_simulating = true;
+    s_ghostDied = false;
+    copyPlayer(g, real);
+    int died = 0, landed = 0;
+    for (int t = 1; t <= delay + after; ++t) {
+        if (t == delay + 1) g->pushButton(PlayerButton::Jump);
+        if (t == delay + 1 + hold) g->releaseButton(PlayerButton::Jump);
+        g->update(s_updateDt);
+        g->resetCollisionLog(false);
+        layer->checkCollisions(g, s_collisionDt, false);
+        if (s_ghostDied) {
+            died = t;
+            break;
+        }
+        // Back on a surface after the click: give it a few more ticks.
+        if (!wave && !air && t > delay + 6 && g->m_isOnGround && ++landed > 8) break;
     }
-    return out;
+    s_simulating = false;
+    return died;
 }
+
+static bool isGhost(PlayerObject* p) {
+    return s_simulating && p == s_ghost.data();
+}
+
+// ---------------------------------------------------------------- gameplay
 
 // Only player 1 is handled.
 struct State {
-    bool down = false;    // is the real key/mouse held?
-    int wait = 0;         // > 0 while a click is being delayed
-    int held = 0;         // how long it was really held while delayed
-    int release = 0;      // ticks until the matching release is sent
-    int watch = 0;        // ticks until a delayed jump counts as a save
-    bool wasGround = false;
-    bool hasLast = false;
-    bool clicked = false; // a press reached the game this tick
-    float lastX = 0.f, lastY = 0.f, dx = 0.f, vy = 0.f;
-    float lastUp = 1.f, arcUp = 1.f;
-    float accel = 0.f, gravity = 0.f, topSpeed = 0.f; // UFO and swing
-    bool recording = false;
-    float takeoff = 0.f;
-    std::vector<float> arc;
-    ArcKey key;
+    bool down = false; // is the real key/mouse held?
+    int wait = 0;      // > 0 while a click is being delayed
+    int held = 0;      // how long it was really held while delayed
+    int release = 0;   // ticks until the matching release is sent
+    int watch = 0;     // ticks until a delayed click counts as a save
 };
 
 static State s;
@@ -335,7 +243,6 @@ static bool s_injecting = false; // true while the mod sends its own input
 
 class $modify(SaverLayer, GJBaseGameLayer) {
     void inject(bool down) {
-        if (down) s.clicked = true;
         s_injecting = true;
         this->handleButton(down, 1, true);
         s_injecting = false;
@@ -344,45 +251,36 @@ class $modify(SaverLayer, GJBaseGameLayer) {
     // How many ticks to delay this click. 0 = send it now.
     int chooseDelay() {
         auto p = m_player1;
-        Mode mode = modeOf(p);
-        if (mode == Mode::None || s.dx < .1f) return 0;
-        if (needsGround(mode) && !p->m_isOnGround) return 0;
-        // a click on an orb belongs to the orb
-        if (p->m_touchingRings && p->m_touchingRings->count() > 0) return 0;
-
-        std::vector<float> const* arc = nullptr;
-        if (needsArc(mode)) {
-            auto it = s_arcs.find(keyFor(p));
-            if (it == s_arcs.end()) {
-                debug("can't predict yet: click once in this mode and let it finish");
-                return 0;
-            }
-            arc = &it->second;
+        std::string tag = std::string("[") + modeName(p) + "] ";
+        if (p->m_isShip) return 0;
+        bool flies = p->m_isBird || p->m_isSwing || p->m_isDart;
+        if (!flies && !p->m_isOnGround) {
+            debug(tag + "click in the air: left alone");
+            return 0;
         }
-        if (mode == Mode::Swing && s.gravity <= 0.f) return 0;
-
-        float x = p->getPositionX();
-        Body body { mode, x, p->getPositionY(), p->m_vehicleSize,
-            p->m_isUpsideDown ? -1.f : 1.f, s.dx, s.vy, s.gravity,
-            std::max(s.topSpeed, 1.f), 90.f, INFINITY };
-        if (arc && mode == Mode::Ufo && arc->size() > 12) {
-            auto const& a = *arc;
-            body.g = std::max(2 * a[10] - a[11] - a[9], 0.f);
+        if (p->m_touchingRings && p->m_touchingRings->count() > 0) {
+            debug(tag + "touching an orb: left alone");
+            return 0;
         }
-        if (mode != Mode::Cube && mode != Mode::Robot) {
-            float low = this->getMinPortalY(), high = this->getMaxPortalY();
-            if (high > low + 90.f) {
-                body.floor = low;
-                body.ceiling = high;
+        if (s_updateDt <= 0.f || !makeGhost(this)) {
+            debug(tag + "predictor not ready");
+            return 0;
+        }
+        int now = deathTick(this, p, 0);
+        if (now == 0) {
+            debug(tag + "clicking now looks safe");
+            return 0;
+        }
+        for (int d = 1; d <= s_ticks; ++d) {
+            if (deathTick(this, p, d) == 0) {
+                debug(tag + ">>> clicking now dies in " + std::to_string(now)
+                    + " ticks: waiting " + std::to_string(d));
+                return d;
             }
         }
-        auto obstacles = obstaclesNear(this, x, x + s.dx * (s_ticks + 400));
-        int delay = bestDelay(body, arc, obstacles, s_ticks);
-        if (delay == 0) debug("click: clicking now looks safe");
-        if (delay < 0) {
-            debug("clicking now would die, and no delay up to " + std::to_string(s_ticks) + " ticks helps");
-        }
-        return std::max(delay, 0);
+        debug(tag + "dies in " + std::to_string(now) + " ticks, no delay up to "
+            + std::to_string(s_ticks) + " helps");
+        return 0;
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
@@ -399,121 +297,142 @@ class $modify(SaverLayer, GJBaseGameLayer) {
             if (delay > 0) {
                 s.wait = delay;
                 s.held = 0;
-                debug(">>> clicking now would die: waiting " + std::to_string(delay) + " ticks");
                 return;
             }
         } else {
             s.down = false;
             if (s.wait > 0) return; // sent after the delayed press
-            s.clicked = true;
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 
-    void keepArc() {
-        if (!s.recording) return;
-        s.recording = false;
-        auto mode = std::get<0>(s.key);
-        auto& best = s_arcs[s.key];
-        size_t least = mode == Mode::Ball ? 10 : 20;
-        if (s.arc.size() > least && s.arc.size() > best.size()) {
-            best = s.arc;
-            debug("click measured (" + std::to_string(best.size()) + " ticks): prediction ready");
-        }
-    }
-
-    // Measure speeds and the shape of real clicks.
-    void observe() {
-        auto p = m_player1;
-        float x = p->getPositionX(), y = p->getPositionY();
-        Mode mode = modeOf(p);
-        if (s.hasLast) {
-            s.dx = x - s.lastX;
-            float vy = y - s.lastY;
-            // gravity = the same change in speed two ticks running
-            float accel = std::abs(vy - s.vy);
-            if (mode == Mode::Swing && !p->m_isOnGround) {
-                if (accel > .02f && accel < 1.f && std::abs(accel - s.accel) < .005f) s.gravity = accel;
-            }
-            if ((mode == Mode::Swing || mode == Mode::Ufo) && std::abs(vy) < 20.f) {
-                s.topSpeed = std::max(s.topSpeed, std::abs(vy));
-            }
-            s.accel = accel;
-            s.vy = vy;
-        }
-
-        bool usable = needsArc(mode) && !p->m_isDead
-            && !(p->m_touchingRings && p->m_touchingRings->count() > 0);
-        if (s.recording && (!usable || keyFor(p) != s.key)) s.recording = false;
-        if (s.recording) {
-            if (p->m_isOnGround || s.clicked) {
-                this->keepArc();
-            } else {
-                s.arc.push_back((y - s.takeoff) * s.arcUp);
-                if (s.arc.size() >= 200) this->keepArc();
-            }
-        }
-        if (!s.recording && usable && s.clicked && s.hasLast
-            && (mode == Mode::Ufo || s.wasGround) && !p->m_isOnGround
-            && (y - s.lastY) * s.lastUp > .01f) {
-            s.recording = true;
-            s.takeoff = s.lastY;
-            s.arcUp = s.lastUp;
-            s.key = keyFor(p);
-            s.arc = { 0.f, (y - s.lastY) * s.lastUp };
-        }
-
-        s.clicked = false;
-        s.lastX = x;
-        s.lastY = y;
-        s.lastUp = p->m_isUpsideDown ? -1.f : 1.f;
-        s.hasLast = true;
-        s.wasGround = p->m_isOnGround;
-    }
-
-    void saverTick() {
-        this->observe();
-        if (s.watch > 0) {
-            if (m_player1->m_isDead) {
-                s.watch = 0;
-                debug("died anyway: the prediction was wrong");
-            } else if (--s.watch == 0) {
-                debug("*** SAVE! Delayed the jump and you're still alive ***");
-            }
-        }
-        if (s.wait > 0) {
-            if (s.down) ++s.held;
-            if (--s.wait == 0) {
-                ++s_delayed;
-                s.watch = 120;
-                this->inject(true);
-                // Already let go: release after the same length of time.
-                if (!s.down) s.release = std::max(s.held, 1);
-            }
-        } else if (s.release > 0 && --s.release == 0) {
-            this->inject(false);
-        }
-    }
-
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (!isHalfTick && m_player1 && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
-            this->saverTick();
+            if (s.watch > 0) {
+                if (m_player1->m_isDead) {
+                    s.watch = 0;
+                    debug("died anyway: the prediction was wrong");
+                } else if (--s.watch == 0) {
+                    debug("*** SAVE! Delayed the click and you're still alive ***");
+                }
+            }
+            if (s.wait > 0) {
+                if (s.down) ++s.held;
+                if (--s.wait == 0) {
+                    ++s_delayed;
+                    s.watch = 60;
+                    this->inject(true);
+                    // Already let go: release after the same length of time.
+                    if (!s.down) s.release = std::max(s.held, 1);
+                }
+            } else if (s.release > 0 && --s.release == 0) {
+                this->inject(false);
+            }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+    }
+
+    int checkCollisions(PlayerObject* player, float dt, bool ignoreDamage) {
+        if (!s_simulating && player == m_player1) s_collisionDt = dt;
+        return GJBaseGameLayer::checkCollisions(player, dt, ignoreDamage);
+    }
+
+    // The ghost only meets blocks, slopes and hazards: no orbs, portals or triggers.
+    void collisionCheckObjects(PlayerObject* player, std::vector<GameObject*>* objects, int count, float dt) {
+        if (!isGhost(player) || !objects) {
+            return GJBaseGameLayer::collisionCheckObjects(player, objects, count, dt);
+        }
+        std::vector<GameObject*> allowed;
+        for (int i = 0; i < count && i < static_cast<int>(objects->size()); ++i) {
+            auto obj = (*objects)[i];
+            if (!obj) continue;
+            auto type = obj->m_objectType;
+            if (type == GameObjectType::Solid || type == GameObjectType::Slope
+                || type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard) {
+                allowed.push_back(obj);
+            }
+        }
+        GJBaseGameLayer::collisionCheckObjects(player, &allowed, static_cast<int>(allowed.size()), dt);
+    }
+
+    bool canBeActivatedByPlayer(PlayerObject* player, EffectGameObject* object) {
+        if (s_simulating) return false;
+        return GJBaseGameLayer::canBeActivatedByPlayer(player, object);
+    }
+
+    void playerTouchedRing(PlayerObject* player, RingObject* ring) {
+        if (!s_simulating) GJBaseGameLayer::playerTouchedRing(player, ring);
+    }
+
+    void playerTouchedTrigger(PlayerObject* player, EffectGameObject* object) {
+        if (!s_simulating) GJBaseGameLayer::playerTouchedTrigger(player, object);
+    }
+
+    void bumpPlayer(PlayerObject* player, EffectGameObject* object) {
+        if (!s_simulating) GJBaseGameLayer::bumpPlayer(player, object);
+    }
+
+    void flipGravity(PlayerObject* player, bool flip, bool noEffects) {
+        if (!isGhost(player)) GJBaseGameLayer::flipGravity(player, flip, noEffects);
+    }
+
+    void gameEventTriggered(GJGameEvent event, int material, int playerID) {
+        if (!s_simulating) GJBaseGameLayer::gameEventTriggered(event, material, playerID);
+    }
+};
+
+class $modify(PlayerObject) {
+    void update(float dt) {
+        auto layer = PlayLayer::get();
+        if (!s_simulating && layer && this == layer->m_player1) s_updateDt = dt;
+        PlayerObject::update(dt);
+    }
+    void ringJump(RingObject* ring, bool skipCheck) {
+        if (!isGhost(this)) PlayerObject::ringJump(ring, skipCheck);
+    }
+    void incrementJumps() {
+        if (!isGhost(this)) PlayerObject::incrementJumps();
+    }
+    void playSpiderDashEffect(CCPoint from, CCPoint to) {
+        if (!isGhost(this)) PlayerObject::playSpiderDashEffect(from, to);
+    }
+};
+
+class $modify(GameObject) {
+    void playShineEffect() {
+        if (!s_simulating) GameObject::playShineEffect();
+    }
+};
+
+class $modify(HardStreak) {
+    void addPoint(CCPoint point) {
+        if (!s_simulating) HardStreak::addPoint(point);
     }
 };
 
 class $modify(PlayLayer) {
-    // Runs when a level is left, so the next level measures its own jump.
-    void onQuit() {
-        s_arcs.clear();
-        s = {};
-        PlayLayer::onQuit();
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        if (s_simulating) {
+            s_ghostDied = true; // nobody really dies during a prediction
+            return;
+        }
+        PlayLayer::destroyPlayer(player, object);
+    }
+
+    void playEndAnimationToPos(CCPoint position) {
+        if (!s_simulating) PlayLayer::playEndAnimationToPos(position);
     }
 
     void resetLevel() {
-        if (s.watch > 0) debug("died or restarted right after a delayed jump");
+        if (s.watch > 0) debug("died or restarted right after a delayed click");
         s = {};
         PlayLayer::resetLevel();
+    }
+
+    void onQuit() {
+        removeGhost();
+        s = {};
+        s_updateDt = 0.f;
+        PlayLayer::onQuit();
     }
 };
