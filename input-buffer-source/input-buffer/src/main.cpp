@@ -32,7 +32,7 @@ static void say(std::string const& text) {
 }
 
 static void showMenu() {
-    say("\n===== INPUT BUFFER v7: game physics =====");
+    say("\n===== INPUT BUFFER v8: clicks and releases =====");
     say("Most ticks a deadly click may be delayed:");
     for (int i = 0; i < 6; ++i) {
         say(std::to_string(i + 1) + ". " + std::to_string(CHOICES[i]) + " tick"
@@ -177,6 +177,12 @@ static void copyPlayer(PlayerObject* g, PlayerObject* p) {
     g->m_playerSpeed = p->m_playerSpeed;
     g->m_isGoingLeft = p->m_isGoingLeft;
     g->m_holdingButtons = p->m_holdingButtons;
+    // robot jump boost and pending jump
+    g->m_accelerationOrSpeed = p->m_accelerationOrSpeed;
+    g->m_isAccelerating = p->m_isAccelerating;
+    g->m_jumpBuffered = p->m_jumpBuffered;
+    g->m_stateJumpBuffered = p->m_stateJumpBuffered;
+    g->m_stateRingJump = p->m_stateRingJump;
     g->m_isDead = false;
     if (g->m_touchingRings) g->m_touchingRings->removeAllObjects();
     g->resetCollisionLog(true);
@@ -193,8 +199,9 @@ static char const* modeName(PlayerObject* p) {
     return "cube";
 }
 
-// Clicks after `delay` ticks. Returns 0 if the ghost lives, else the tick it died.
-static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay) {
+// Clicks (or lets go) after `delay` ticks. Returns 0 if the ghost lives, else
+// the tick it died.
+static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool release = false) {
     bool wave = real->m_isDart;
     bool air = real->m_isBird || real->m_isSwing;
     // How long the click is assumed to be held, and how far past it to look.
@@ -206,9 +213,14 @@ static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay) {
     s_ghostDied = false;
     copyPlayer(g, real);
     int died = 0, landed = 0;
+    if (release) g->pushButton(PlayerButton::Jump); // start out holding
     for (int t = 1; t <= delay + after; ++t) {
-        if (t == delay + 1) g->pushButton(PlayerButton::Jump);
-        if (t == delay + 1 + hold) g->releaseButton(PlayerButton::Jump);
+        if (release) {
+            if (t == delay + 1) g->releaseButton(PlayerButton::Jump);
+        } else {
+            if (t == delay + 1) g->pushButton(PlayerButton::Jump);
+            if (t == delay + 1 + hold) g->releaseButton(PlayerButton::Jump);
+        }
         g->update(s_updateDt);
         g->resetCollisionLog(false);
         layer->checkCollisions(g, s_collisionDt, false);
@@ -235,6 +247,7 @@ struct State {
     int wait = 0;      // > 0 while a click is being delayed
     int held = 0;      // how long it was really held while delayed
     int release = 0;   // ticks until the matching release is sent
+    int letGo = 0;     // > 0 while a release is being delayed
     int watch = 0;     // ticks until a delayed click counts as a save
 };
 
@@ -283,6 +296,36 @@ class $modify(SaverLayer, GJBaseGameLayer) {
         return 0;
     }
 
+    // How many ticks to keep holding before letting go (wave and robot only).
+    int chooseReleaseDelay() {
+        auto p = m_player1;
+        if (!s_enabled || (!p->m_isDart && !p->m_isRobot)) return 0;
+        if (s_updateDt <= 0.f || !makeGhost(this)) return 0;
+        std::string tag = std::string("[") + modeName(p) + "] ";
+        int now = deathTick(this, p, 0, true);
+        if (now == 0) {
+            debug(tag + "letting go now looks safe");
+            return 0;
+        }
+        for (int d = 1; d <= s_ticks; ++d) {
+            if (deathTick(this, p, d, true) == 0) {
+                debug(tag + ">>> letting go now dies in " + std::to_string(now)
+                    + " ticks: holding " + std::to_string(d) + " more");
+                return d;
+            }
+        }
+        debug(tag + "letting go dies in " + std::to_string(now) + " ticks, holding up to "
+            + std::to_string(s_ticks) + " more does not help");
+        return 0;
+    }
+
+    // Send a release now, or hold on a little longer if that saves the player.
+    void letGoWhenSafe() {
+        int delay = this->chooseReleaseDelay();
+        if (delay > 0) s.letGo = delay;
+        else this->inject(false);
+    }
+
     void handleButton(bool down, int button, bool isPlayer1) {
         if (s_injecting || button != 1 || !isPlayer1 || !m_player1
             || static_cast<GJBaseGameLayer*>(PlayLayer::get()) != this) {
@@ -293,6 +336,11 @@ class $modify(SaverLayer, GJBaseGameLayer) {
             s.down = true;
             s.wait = 0;
             s.release = 0;
+            // A release is still waiting: it has to go out before this click.
+            if (s.letGo > 0) {
+                s.letGo = 0;
+                this->inject(false);
+            }
             int delay = s_enabled ? this->chooseDelay() : 0;
             if (delay > 0) {
                 s.wait = delay;
@@ -302,6 +350,7 @@ class $modify(SaverLayer, GJBaseGameLayer) {
         } else {
             s.down = false;
             if (s.wait > 0) return; // sent after the delayed press
+            return this->letGoWhenSafe();
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
@@ -326,6 +375,10 @@ class $modify(SaverLayer, GJBaseGameLayer) {
                     if (!s.down) s.release = std::max(s.held, 1);
                 }
             } else if (s.release > 0 && --s.release == 0) {
+                this->letGoWhenSafe();
+            } else if (s.letGo > 0 && --s.letGo == 0) {
+                ++s_delayed;
+                s.watch = 60;
                 this->inject(false);
             }
         }
