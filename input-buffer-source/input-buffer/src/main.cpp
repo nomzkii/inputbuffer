@@ -110,9 +110,9 @@ static bool survives(Body const& b, std::vector<float> const* arc,
             bool hazard = false;
             for (auto const& o : obstacles) {
                 if (x + half < o.rect.getMinX() || x - half > o.rect.getMaxX()) continue;
-                float near = b.up > 0 ? o.rect.getMinY() : o.rect.getMaxY();
-                if ((near - y) * b.up > 0.f && (edge - near) * b.up > 0.f) {
-                    edge = near;
+                float face = b.up > 0 ? o.rect.getMinY() : o.rect.getMaxY();
+                if ((face - y) * b.up > 0.f && (edge - face) * b.up > 0.f) {
+                    edge = face;
                     hazard = !o.solid;
                 }
             }
