@@ -32,7 +32,7 @@ static void say(std::string const& text) {
 }
 
 static void showMenu() {
-    say("\n===== INPUT BUFFER v10: self-check =====");
+    say("\n===== INPUT BUFFER v12: all modes but ship =====");
     say("Most ticks a deadly click may be delayed:");
     for (int i = 0; i < 6; ++i) {
         say(std::to_string(i + 1) + ". " + std::to_string(CHOICES[i]) + " tick"
@@ -128,6 +128,9 @@ static GJBaseGameLayer* s_owner = nullptr;
 static float s_updateDt = 0.f, s_collisionDt = 0.f;
 // what the last simulation actually did, for the self-check line
 static float s_movedX = 0.f, s_movedY = 0.f;
+static float s_dx = 0.f, s_lastX = 0.f; // the real player's speed per tick
+static float s_lastY = 0.f, s_yScale = .225f; // height change per unit of yVelocity
+static int s_byGame = 0, s_byMod = 0; // who moved the copy
 static int s_checks = 0, s_offered = 0, s_allowed = 0, s_ticksRun = 0;
 
 static void removeGhost() {
@@ -202,6 +205,37 @@ static char const* modeName(PlayerObject* p) {
     return "cube";
 }
 
+static void place(PlayerObject* g, CCPoint to) {
+    g->m_position = to;
+    g->setPosition(to);
+    g->m_isObjectRectDirty = true;
+    g->m_isOrientedBoxDirty = true;
+}
+
+// Whichever of the two positions the game changed is the true one.
+static CCPoint positionSince(PlayerObject* g, CCPoint from) {
+    CCPoint own = g->m_position;
+    if (std::abs(own.x - from.x) > .001f || std::abs(own.y - from.y) > .001f) return own;
+    return g->CCNode::getPosition();
+}
+
+// One tick of the copy: let the game move it, and fill in what it did not.
+static void stepCopy(PlayerObject* g) {
+    CCPoint from = g->m_position;
+    g->m_lastPosition = from;
+    g->update(s_updateDt);
+    CCPoint moved = positionSince(g, from);
+    bool gameX = std::abs(moved.x - from.x) > .001f;
+    bool gameY = std::abs(moved.y - from.y) > .001f;
+    if (gameX) ++s_byGame; else ++s_byMod;
+    CCPoint to = moved;
+    if (!gameX) to.x = from.x + s_dx;
+    if (!gameY && !g->m_isOnGround) {
+        to.y = from.y + static_cast<float>(g->m_yVelocity) * s_yScale;
+    }
+    place(g, to);
+}
+
 // Clicks (or lets go) after `delay` ticks. Returns 0 if the ghost lives, else
 // the tick it died.
 static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool release = false, int tapHold = 0) {
@@ -217,7 +251,9 @@ static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool
     copyPlayer(g, real);
     int died = 0, landed = 0;
     s_checks = s_offered = s_allowed = s_ticksRun = 0;
-    float startX = g->m_position.x, startY = g->m_position.y;
+    s_byGame = s_byMod = 0;
+    place(g, real->getPosition());
+    float startX = g->getPositionX(), startY = g->getPositionY();
     if (release) g->pushButton(PlayerButton::Jump); // start out holding
     for (int t = 1; t <= delay + after; ++t) {
         if (release) {
@@ -226,12 +262,26 @@ static int deathTick(GJBaseGameLayer* layer, PlayerObject* real, int delay, bool
             if (t == delay + 1) g->pushButton(PlayerButton::Jump);
             if (t == delay + 1 + hold) g->releaseButton(PlayerButton::Jump);
         }
-        g->update(s_updateDt);
+        if (wave) {
+            // The game's update does not move a copy, so steer the wave here:
+            // forward at the real speed, 45 degrees up or down (steeper if mini).
+            bool holding = release ? t <= delay : t > delay && t <= delay + hold;
+            float slope = g->m_vehicleSize < .9f ? 2.f : 1.f;
+            float dir = (holding ? 1.f : -1.f) * (g->m_isUpsideDown ? -1.f : 1.f);
+            CCPoint from = g->getPosition();
+            CCPoint to(from.x + s_dx, from.y + dir * slope * s_dx);
+            g->m_lastPosition = from;
+            place(g, to);
+        } else {
+            stepCopy(g);
+        }
         g->resetCollisionLog(false);
+        CCPoint before = g->m_position;
         layer->checkCollisions(g, s_collisionDt, false);
+        place(g, positionSince(g, before)); // floors and blocks push it back
         s_ticksRun = t;
-        s_movedX = g->m_position.x - startX;
-        s_movedY = g->m_position.y - startY;
+        s_movedX = g->getPositionX() - startX;
+        s_movedY = g->getPositionY() - startY;
         if (s_ghostDied) {
             died = t;
             break;
@@ -283,7 +333,8 @@ static void selfCheck(GJBaseGameLayer* layer, PlayerObject* p, bool release) {
     say("  copy: ran " + std::to_string(s_ticksRun) + " ticks, moved x " + std::to_string(static_cast<int>(s_movedX))
         + " y " + std::to_string(static_cast<int>(s_movedY)) + ", collision checks " + std::to_string(s_checks)
         + ", objects " + std::to_string(s_offered) + " (deadly or solid " + std::to_string(s_allowed)
-        + "), dt " + std::to_string(s_updateDt) + " / " + std::to_string(s_collisionDt));
+        + "), dt " + std::to_string(s_updateDt) + " / " + std::to_string(s_collisionDt) + ", speed " + std::to_string(s_dx) + ", moved by game " + std::to_string(s_byGame)
+        + " / by mod " + std::to_string(s_byMod) + ", y scale " + std::to_string(s_yScale));
 }
 
 static std::string ticksText(int n) {
@@ -326,7 +377,7 @@ class $modify(SaverLayer, GJBaseGameLayer) {
             debug(tag + "touching an orb: left alone");
             return 0;
         }
-        if (s_updateDt <= 0.f || !makeGhost(this)) {
+        if (s_updateDt <= 0.f || s_dx <= 0.f || !makeGhost(this)) {
             debug(tag + "predictor not ready");
             return 0;
         }
@@ -343,7 +394,7 @@ class $modify(SaverLayer, GJBaseGameLayer) {
     int chooseReleaseDelay() {
         auto p = m_player1;
         if (!s_enabled || (!p->m_isDart && !p->m_isRobot)) return 0;
-        if (s_updateDt <= 0.f || !makeGhost(this)) return 0;
+        if (s_updateDt <= 0.f || s_dx <= 0.f || !makeGhost(this)) return 0;
         std::string tag = std::string("[") + modeName(p) + "] ";
         int now = 0, then = 0;
         int delay = bestWait(this, p, s_ticks, true, now, then);
@@ -392,6 +443,18 @@ class $modify(SaverLayer, GJBaseGameLayer) {
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (!isHalfTick && m_player1 && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
+            float x = m_player1->getPositionX();
+            float step = x - s_lastX;
+            if (step > 0.f && step < 20.f) s_dx = step; // ignores restarts
+            s_lastX = x;
+            // learn how yVelocity turns into height from the real player
+            float y = m_player1->getPositionY();
+            float v = static_cast<float>(m_player1->m_yVelocity);
+            if (!m_player1->m_isOnGround && !m_player1->m_isDart && std::abs(v) > 1.f) {
+                float scale = (y - s_lastY) / v;
+                if (scale > .05f && scale < 1.f) s_yScale = scale;
+            }
+            s_lastY = y;
             if (s.watch > 0) {
                 if (m_player1->m_isDead) {
                     s.watch = 0;
